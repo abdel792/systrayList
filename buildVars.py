@@ -23,10 +23,10 @@ addon_info = AddonInfo(
 	# Translators: Long description to be shown for this add-on on add-on information from add-on store
 	addon_description = _("""Shows the list of buttons on the System Tray with NVDA+F11 once, twice shows running task lists."""),
 	# version
-	addon_version = "2026.08.24",
+	addon_version = "2026.12.03",
 	# Brief changelog for this version
 	# Translators: what's new content for the add-on version to be shown in the add-on store
-	addon_changelog = _("""Updated the Polish translation and documentation."""),
+	addon_changelog = _("""Fixed the system tray and taskbar lists on Windows 11 26H2, where they could fail to open. Fixed the error sound when clicking an item. The minimum supported NVDA version is now 2026.1 (Windows 10 or later)."""),
 	# Author(s)
 	addon_author = "Rui Fontes <rui.fontes@tiflotecnia.com>, Rui Batista <ruiandrebatista@gmail.com>, Joseph Lee <joseph.lee22590@gmail.com>, NVDA Community Contributors",
 	# URL for the add-on documentation support
@@ -36,7 +36,7 @@ addon_info = AddonInfo(
 	# Documentation file name
 	addon_docFileName="readme.html",
 	# Minimum NVDA version supported (e.g. "2019.3.0", minor version is optional)
-	addon_minimumNVDAVersion ="2021.1",
+	addon_minimumNVDAVersion ="2026.1",
 	# Last NVDA version supported/tested (e.g. "2024.4.0", ideally more recent than minimum version)
 	addon_lastTestedNVDAVersion = "2026.2",
 	# Add-on update channel (default is None, denoting stable releases,
