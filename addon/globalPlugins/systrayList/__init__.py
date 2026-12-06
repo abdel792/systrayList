@@ -15,80 +15,53 @@ import scriptHandler
 from scriptHandler import script
 import NVDAObjects
 import winUser
-import windowUtils
-import UIAHandler
-import ctypes
+from winVersion import getWinVer, WinVersion
+
+# from UIAHandler import handler
+# import comtypes
+from comtypes import COMError
 import gui
 import addonHandler
 
 addonHandler.initTranslation()
 
 
+def isWin11():
+	return getWinVer() >= WinVersion(major=10, minor=0, build=22000)
+
+
 def mouseEvents(location, *events):
-	if not location:
-		return
 	x, y = int(location[0] + location[2] / 2), int(location[1] + location[3] / 2)
-	# Move the cursor to the center of the element.
+	# move the cursor
 	winUser.setCursorPos(x, y)
-	# Simulate pressing mouse button events.
+	# simulation of pressing mouse button
 	for event in events:
 		winUser.mouse_event(event, 0, 0, 0, 0)
 
 
-def _isClockElement(el, client, clsName=""):
-	if clsName == "SystemTray.OmniButton":
-		return True
+def invokeUIAElement(element):
+	"""
+	Activate a UIA element with its Invoke pattern.
+	Returns False if the element can't be invoked, so the caller can fall back to a mouse click.
+	"""
+	from UIAHandler import UIA
+
 	try:
-		walker = client.RawViewWalker
-		child = walker.GetFirstChildElement(el)
-		while child is not None:
-			try:
-				aid = child.CurrentAutomationId or ""
-				if aid in ("TimeInnerTextBlock", "DateInnerTextBlock"):
-					return True
-			except Exception:
-				pass
-			child = walker.GetNextSiblingElement(child)
-	except Exception:
-		pass
-	return False
+		pattern = element.GetCurrentPattern(UIA.UIA_InvokePatternId)
+		if not pattern:
+			return False
+		pattern.QueryInterface(UIA.IUIAutomationInvokePattern).Invoke()
+	except COMError:
+		return False
+	return True
 
 
-def _isOverflowButtonElement(el, client):
-	# Locale-independent check: look for the chevron glyph (\ue971) on child elements.
-	try:
-		walker = client.RawViewWalker
-		child = walker.GetFirstChildElement(el)
-		while child is not None:
-			try:
-				if (child.CurrentName or "") == "\ue971":
-					return True
-			except Exception:
-				pass
-			child = walker.GetNextSiblingElement(child)
-	except Exception:
-		pass
-	return False
-
-
-def _activateOverflowButton(uiaElement, location):
-	if not location:
+def activate(item, events, useInvoke):
+	# item is (name, location, UIA element or None).
+	# Some Windows 11 taskbar buttons, such as "Show hidden icons", ignore simulated mouse clicks.
+	if useInvoke and item[2] is not None and invokeUIAElement(item[2]):
 		return
-	x = int(location[0] + location[2] / 2)
-	y = int(location[1] + location[3] / 2)
-	winUser.setCursorPos(x, y)
-	if uiaElement is not None:
-		try:
-			patternObj = uiaElement.GetCurrentPattern(UIAHandler.UIA_InvokePatternId)
-			if patternObj:
-				invokePattern = patternObj.QueryInterface(UIAHandler.IUIAutomationInvokePattern)
-				invokePattern.Invoke()
-				return
-		except Exception:
-			pass
-	# Fall back to a single left mouse click if UIA Invoke is unavailable.
-	winUser.mouse_event(winUser.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-	winUser.mouse_event(winUser.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+	mouseEvents(item[1], *events)
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -99,7 +72,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._systrayListDialog = None
 
 	def terminate(self):
-		# Destroy the window on plugin deletion to prevent issues when reloading the plugin.
+		# Destroy the window on plugin deletion just to make sure it goes away
+		# (to prevent strange things when reloading plugin)
 		try:
 			if self._systrayListDialog:
 				self._systrayListDialog.Destroy()
@@ -107,111 +81,59 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			pass
 
 	def _findAccessibleLeafsFromWindowClassPath(self, windowClassPath):
-		# Create a list of (obj.name, obj.location) tuples.
+		# Create a list of (obj.name, obj.location, None)
 		h, FindWindowEx = 0, winUser.user32.FindWindowExW
 		for element in windowClassPath:
 			h = FindWindowEx(h, 0, element, 0)
 		leafs = []
-		if not h:
-			return leafs
 		o = NVDAObjects.IAccessible.getNVDAObjectFromEvent(h, -4, 1)
-		# When o.next is None, there are no more objects on the systray.
+		# When o.next is None it means that there is no more objects on the systray.
 		while o is not None:
 			if o.name:
-				leafs.append((o.name, o.location))
+				leafs.append((o.name, o.location, None))
 			o = o.next
 		return leafs
 
-	def _findAccessibleLeafsFromWindowClassPath11(self, windowClassPath):
-		# Create a list of (obj.name, obj.location) tuples.
-		h = 0
-		for className in windowClassPath:
-			h = ctypes.windll.user32.FindWindowExA(h, 0, className, 0)
-		leafs = []
-		if not h:
-			return leafs
-		rootObj = NVDAObjects.IAccessible.getNVDAObjectFromEvent(h, -4, 0)
-		firstChild = rootObj.firstChild if rootObj else None
-		children = firstChild.children if firstChild else []
-		for o in children:
-			if o.name:
-				leafs.append((o.name, o.location))
-		return leafs
+	def _findTaskbarUIALeafs(self, classNamePrefix):
+		"""
+		Create a list of (name, location, element) for the UIA elements on the Windows 11 taskbar
+		whose class name starts with classNamePrefix.
+		Finding them by class name (Taskbar.TaskListButtonAutomationPeer and SystemTray.*)
+		does not depend on the layout of the taskbar, which changes between Windows 11 releases
+		(since 26H2 the taskbar buttons and the system tray buttons share a single container).
+		"""
+		import UIAHandler
 
-	def _findAccessibleSystemTrayLeafs_UIA(self):
-		"""
-		Retrieve System Tray buttons via UI Automation (Windows 11 22H2 / 26H2+).
-		Returns tuples of (cleanName, location, uiaElement, isOverflowButton).
-		"""
-		leafs = []
-		shell = winUser.FindWindow("Shell_TrayWnd", None)
-		if not shell:
-			return leafs
-		client = UIAHandler.handler.clientObject
-		root = client.ElementFromHandle(shell)
-		if not root:
-			return leafs
-		cond = client.CreatePropertyCondition(
-			UIAHandler.UIA_AutomationIdPropertyId,
-			"SystemTrayIcon",
-		)
-		elements = root.FindAll(UIAHandler.TreeScope_Descendants, cond)
-		if not elements:
-			return leafs
-		for i in range(elements.Length):
-			el = elements.GetElement(i)
-			if not el:
-				continue
-			try:
-				clsName = el.CurrentClassName or ""
-				# Exclude "Show desktop" and the clock button.
-				if clsName == "SystemTray.ShowDesktopButton" or _isClockElement(el, client, clsName):
-					continue
-				name = (el.CurrentName or "").strip()
-				rect = el.CurrentBoundingRectangle
-			except Exception:
-				continue
-			if not name:
-				continue
-			cleanName = " - ".join(line.strip() for line in name.splitlines() if line.strip())
-			width = max(0, rect.right - rect.left)
-			height = max(0, rect.bottom - rect.top)
-			location = (rect.left, rect.top, width, height)
-			isOverflow = _isOverflowButtonElement(el, client)
-			leafs.append((cleanName, location, el, isOverflow))
-		return leafs
-
-
-	def _findAccessibleLeafsFromWindowClassPath11_22h2(self):
-		"""
-		Create a list of (obj.name, obj.location) tuples.
-		"""
-		# Try UIA first (required on Windows 11 26H2 build 26300.10075+ where TrayNotifyWnd/InputSite
-		# no longer expose icons via IAccessible).
-		leafs = self._findAccessibleSystemTrayLeafs_UIA()
-		if leafs:
-			return leafs
-		# Fallback to legacy IAccessible InputSite lookup.
+		if not UIAHandler.handler:
+			return []
 		h = winUser.FindWindow("Shell_TrayWnd", None)
 		if not h:
 			return []
+		client = UIAHandler.handler.clientObject
+		TreeScope_Descendants = 4
 		try:
-			hwnd = windowUtils.findDescendantWindow(
-				h,
-				visible=None,
-				controlID=None,
-				className="Windows.UI.Input.InputSite.WindowClass",
+			elements = client.ElementFromHandle(h).FindAll(
+				TreeScope_Descendants,
+				client.CreateTrueCondition(),
 			)
-		except LookupError:
-			hwnd = 0
-		if not hwnd:
+		except COMError:
 			return []
-		rootObj = NVDAObjects.IAccessible.getNVDAObjectFromEvent(hwnd, -4, 0)
-		children = rootObj.children if rootObj else []
 		leafs = []
-		for o in range(1, len(children)):
-			if children[o].name:
-				leafs.append((children[o].name.strip(), children[o].location))
+		for i in range(elements.Length if elements else 0):
+			element = elements.GetElement(i)
+			try:
+				if not (element.CurrentClassName or "").startswith(classNamePrefix):
+					continue
+				name = element.CurrentName or ""
+				rect = element.CurrentBoundingRectangle
+			except COMError:
+				continue
+			# Some names span several lines (e.g. network status); show them on one line.
+			name = ", ".join(line.strip() for line in name.splitlines() if line.strip())
+			if not name:
+				continue
+			location = (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+			leafs.append((name, location, element))
 		return leafs
 
 	@script(
@@ -230,30 +152,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._createTaskList()
 
 	def _createSystrayList(self):
-		path = ("shell_TrayWnd", "TrayNotifyWnd", "SysPager", "ToolbarWindow32")
-		path11 = ("shell_TrayWnd", "TrayNotifyWnd", "Windows.UI.Composition.DesktopWindowContentBridge")
-		try:
-			from winVersion import getWinVer, WinVersion
-
-			win11_22h2 = getWinVer() >= WinVersion(major=10, minor=0, build=22621)
-			win11 = getWinVer() >= WinVersion(major=10, minor=0, build=22000)
-		except ImportError:
-			win11_22h2 = False
-			win11 = False
-		if win11_22h2:
-			objects = self._findAccessibleLeafsFromWindowClassPath11_22h2()
-		elif win11:
-			objects = self._findAccessibleLeafsFromWindowClassPath11(path11)
+		if isWin11():
+			objects = self._findTaskbarUIALeafs("SystemTray.")
 		else:
-			objects = self._findAccessibleLeafsFromWindowClassPath(path)
+			objects = self._findAccessibleLeafsFromWindowClassPath(
+				("Shell_TrayWnd", "TrayNotifyWnd", "SysPager", "ToolbarWindow32"),
+			)
 		self._createObjectsWindow(objects, _("System Tray List"), _("Icons on the System Tray:"))
 
 	def _createTaskList(self):
-		from winVersion import getWinVer, WinVersion
-
-		win11_25h2 = getWinVer() >= WinVersion(major=10, minor=0, build=26200)
-		if win11_25h2:
-			objects = self._findAccessibleTaskbarLeafs_win11_25H2()
+		if isWin11():
+			objects = self._findTaskbarUIALeafs("Taskbar.TaskListButtonAutomationPeer")
 		else:
 			objects = self._findAccessibleLeafsFromWindowClassPath(
 				("Shell_TrayWnd", "RebarWindow32", "MSTaskSwWClass", "MSTaskListWClass"),
@@ -264,81 +173,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			_("Icons of running applications on the taskbar:"),
 		)
 
-	def _findAccessibleTaskbarLeafs_UIA(self):
-		"""
-		Retrieve Taskbar application buttons via UI Automation.
-		"""
-		leafs = []
-		shell = winUser.FindWindow("Shell_TrayWnd", None)
-		if not shell:
-			return leafs
-		client = UIAHandler.handler.clientObject
-		root = client.ElementFromHandle(shell)
-		if not root:
-			return leafs
-		cond = client.CreatePropertyCondition(
-			UIAHandler.UIA_ClassNamePropertyId,
-			"Taskbar.TaskListButtonAutomationPeer",
-		)
-		elements = root.FindAll(UIAHandler.TreeScope_Descendants, cond)
-		if not elements:
-			return leafs
-		for i in range(elements.Length):
-			el = elements.GetElement(i)
-			try:
-				name = (el.CurrentName or "").strip()
-				rect = el.CurrentBoundingRectangle
-			except Exception:
-				continue
-			if not name:
-				continue
-			width = max(0, rect.right - rect.left)
-			height = max(0, rect.bottom - rect.top)
-			location = (rect.left, rect.top, width, height)
-			leafs.append((name, location))
-		return leafs
-
-	def _findAccessibleTaskbarLeafs_win11_25H2(self):
-		"""
-		Create a list of (obj.name, obj.location) tuples.
-		"""
-		# Try UIA first (for Windows 11 26H2 build 26300.10075+).
-		leafs = self._findAccessibleTaskbarLeafs_UIA()
-		if leafs:
-			return leafs
-		# Fallback to legacy IAccessible InputSite lookup.
-		h = winUser.FindWindow("Shell_TrayWnd", None)
-		if not h:
-			return []
-		try:
-			hwnd = windowUtils.findDescendantWindow(
-				h,
-				visible=None,
-				controlID=None,
-				className="Windows.UI.Input.InputSite.WindowClass",
-			)
-		except LookupError:
-			hwnd = 0
-		if not hwnd:
-			return []
-		rootObj = NVDAObjects.IAccessible.getNVDAObjectFromEvent(hwnd, -4, 0)
-		children = rootObj.children if rootObj else []
-		taskbar = children[0].children if len(children) > 0 else []
-		leafs = []
-		for o in range(1, len(taskbar)):
-			if taskbar[o].name:
-				leafs.append((taskbar[o].name, taskbar[o].location))
-		return leafs
-
 	def _createObjectsWindow(self, objects, title, label):
 		if globalVars.appArgs.secure:
 			return
-		# Create the window on the first call.
+		# If this is the first call create the Window
 		if not self._systrayListDialog:
 			self._systrayListDialog = SystrayListDialog(gui.mainFrame, objects)
-		# Update the list in the dialog.
+		# Update the list in the dialog
 		self._systrayListDialog.updateSystray(objects, title, label)
-		# Show the window if it is hidden.
+		# Show the window if it is hidden
 		if not self._systrayListDialog.IsShown():
 			gui.mainFrame.prePopup()
 			self._systrayListDialog.Show()
@@ -349,16 +192,18 @@ class SystrayListDialog(wx.Dialog):
 	def __init__(self, parent, systray, title=""):
 		self.systray = systray
 		super(SystrayListDialog, self).__init__(parent, title=title)
-		# Create interface.
+		# Create interface
 		mainSizer = wx.BoxSizer(wx.VERTICAL)
 		tasksSizer = wx.BoxSizer(wx.VERTICAL)
-		# Create a label and a list view for systray entries.
+		# Create a label and a list view for systray entries
+		# Label is above the list view.
 		self.tasksLabel = wx.StaticText(self, -1)
 		tasksSizer.Add(self.tasksLabel)
 		self.listBox = wx.ListBox(self, wx.NewIdRef(), style=wx.LB_SINGLE, size=(550, 250))
 		tasksSizer.Add(self.listBox, proportion=8)
 		mainSizer.Add(tasksSizer)
-		# Create buttons in a horizontal row.
+		# Create buttons.
+		# Buttons are in a horizontal row
 		buttonsSizer = wx.BoxSizer(wx.HORIZONTAL)
 		leftClickButtonID = wx.NewIdRef()
 		# Translators: A button on the system tray list dialog to perform left mouse click.
@@ -369,15 +214,22 @@ class SystrayListDialog(wx.Dialog):
 		leftDoubleClickButton = wx.Button(self, leftDoubleClickButtonID, _("Left &Double Click"))
 		buttonsSizer.Add(leftDoubleClickButton)
 		rightClickButtonID = wx.NewIdRef()
-		# Translators: A button on the system tray list dialog to perform right mouse click.
+		# Translators: A button in the system tray list dialog to perform right mouse click.
 		rightClickButton = wx.Button(self, rightClickButtonID, _("&Right Click"))
 		buttonsSizer.Add(rightClickButton)
 		cancelButton = wx.Button(self, wx.ID_CANCEL)
 		buttonsSizer.Add(cancelButton)
-		# Bind the buttons to perform mouse clicks.
+		# Bind the buttons to perform mouse clicks
+		# The "makeBindingClicFunction" just returns a function
+		# that performs the passed events. Functional programming at its best.
+		# Except for Cancel button that should destroy this dialog.
 		self.Bind(
 			wx.EVT_BUTTON,
-			self.makeBindingClickFunction(winUser.MOUSEEVENTF_LEFTDOWN, winUser.MOUSEEVENTF_LEFTUP),
+			self.makeBindingClickFunction(
+				winUser.MOUSEEVENTF_LEFTDOWN,
+				winUser.MOUSEEVENTF_LEFTUP,
+				useInvoke=True,
+			),
 			id=leftClickButtonID,
 		)
 		self.Bind(
@@ -387,6 +239,7 @@ class SystrayListDialog(wx.Dialog):
 				winUser.MOUSEEVENTF_LEFTUP,
 				winUser.MOUSEEVENTF_LEFTDOWN,
 				winUser.MOUSEEVENTF_LEFTUP,
+				useInvoke=True,
 			),
 			id=leftDoubleClickButtonID,
 		)
@@ -405,22 +258,17 @@ class SystrayListDialog(wx.Dialog):
 	def onClose(self, evt):
 		self.Destroy()
 
-	def makeBindingClickFunction(self, *events):
+	def makeBindingClickFunction(self, *events, useInvoke=False):
 		def func(event):
-			index = self.listBox.GetSelections()
-			if index and 0 <= index[0] < len(self.systray):
-				item = self.systray[index[0]]
-				location = item[1]
-				uiaElement = item[2] if len(item) > 2 else None
-				isOverflow = item[3] if len(item) > 3 else False
-				self.Hide()
-				if location:
-					if isOverflow:
-						wx.CallLater(60, _activateOverflowButton, uiaElement, location)
-					else:
-						wx.CallLater(50, mouseEvents, location, *events)
-			else:
-				self.Hide()
+			index = self.listBox.GetSelection()
+			# Hide the dialog and bring the taskbar to the foreground before clicking.
+			# If the click lands while focus is still inside NVDA, Windows plays the error sound.
+			self.Hide()
+			taskbar = winUser.FindWindow("Shell_TrayWnd", None)
+			if taskbar:
+				winUser.setForegroundWindow(taskbar)
+			if 0 <= index < len(self.systray):
+				wx.CallLater(100, activate, self.systray[index], events, useInvoke)
 
 		return func
 
@@ -428,12 +276,9 @@ class SystrayListDialog(wx.Dialog):
 		# Clear the label, otherwise a jumble of labels will be shown on screen and via screen review.
 		self.tasksLabel.SetLabel("")
 		self.SetTitle(title)
+		self.tasksLabel.SetLabel(label)
 		self.systray = systray
+		self.listBox.SetItems([obj[0] for obj in self.systray])
 		if self.systray:
-			self.tasksLabel.SetLabel(label)
-			self.listBox.SetItems([obj[0] for obj in self.systray])
 			self.listBox.Select(0)
-			self.listBox.SetFocus()
-		else:
-			self.tasksLabel.SetLabel(_("No icons found on the System Tray."))
-			self.listBox.SetItems([])
+		self.listBox.SetFocus()
