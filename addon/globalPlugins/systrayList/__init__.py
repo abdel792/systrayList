@@ -64,26 +64,8 @@ def activate(item, events, useInvoke):
 	mouseEvents(item[1], *events)
 
 
-def _isExcludedSystemTrayElement(element, client, className):
-	if className in ("SystemTray.OmniButton", "SystemTray.ShowDesktopButton"):
-		return True
-	try:
-		walker = client.RawViewWalker
-		child = walker.GetFirstChildElement(element)
-		while child is not None:
-			try:
-				automationId = child.CurrentAutomationId or ""
-				if automationId in ("TimeInnerTextBlock", "DateInnerTextBlock"):
-					return True
-			except (COMError, ValueError):
-				pass
-			try:
-				child = walker.GetNextSiblingElement(child)
-			except (COMError, ValueError):
-				break
-	except (COMError, ValueError):
-		pass
-	return False
+# Taskbar buttons that share the SystemTray. class prefix but are not tray icons.
+EXCLUDED_SYSTEM_TRAY_CLASSES = ("SystemTray.OmniButton", "SystemTray.ShowDesktopButton")
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -141,14 +123,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		except COMError:
 			return []
 		leafs = []
-		filterSystemTray = classNamePrefix == "SystemTray."
 		for i in range(elements.Length if elements else 0):
 			element = elements.GetElement(i)
 			try:
 				className = element.CurrentClassName or ""
 				if not className.startswith(classNamePrefix):
 					continue
-				if filterSystemTray and _isExcludedSystemTrayElement(element, client, className):
+				if className in EXCLUDED_SYSTEM_TRAY_CLASSES:
 					continue
 				name = element.CurrentName or ""
 				rect = element.CurrentBoundingRectangle
@@ -184,7 +165,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			objects = self._findAccessibleLeafsFromWindowClassPath(
 				("Shell_TrayWnd", "TrayNotifyWnd", "SysPager", "ToolbarWindow32"),
 			)
-		self._createObjectsWindow(objects, _("System Tray List"), _("Icons on the System Tray:"))
+		self._createObjectsWindow(
+			objects,
+			_("System Tray List"),
+			_("Icons on the System Tray:"),
+			# Translators: Shown in the system tray list dialog when no icons were found.
+			_("No icons found on the System Tray."),
+		)
 
 	def _createTaskList(self):
 		if isWin11():
@@ -197,16 +184,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			objects,
 			_("Taskbar List"),
 			_("Icons of running applications on the taskbar:"),
+			# Translators: Shown in the taskbar list dialog when no running applications were found.
+			_("No running applications found on the taskbar."),
 		)
 
-	def _createObjectsWindow(self, objects, title, label):
+	def _createObjectsWindow(self, objects, title, label, emptyLabel):
 		if globalVars.appArgs.secure:
 			return
 		# If this is the first call create the Window
 		if not self._systrayListDialog:
 			self._systrayListDialog = SystrayListDialog(gui.mainFrame, objects)
 		# Update the list in the dialog
-		self._systrayListDialog.updateSystray(objects, title, label)
+		self._systrayListDialog.updateSystray(objects, title, label, emptyLabel)
 		# Show the window if it is hidden
 		if not self._systrayListDialog.IsShown():
 			gui.mainFrame.prePopup()
@@ -298,7 +287,7 @@ class SystrayListDialog(wx.Dialog):
 
 		return func
 
-	def updateSystray(self, systray, title, label):
+	def updateSystray(self, systray, title, label, emptyLabel):
 		# Clear the label, otherwise a jumble of labels will be shown on screen and via screen review.
 		self.tasksLabel.SetLabel("")
 		self.SetTitle(title)
@@ -307,7 +296,7 @@ class SystrayListDialog(wx.Dialog):
 			self.tasksLabel.SetLabel(label)
 			self.listBox.SetItems([obj[0] for obj in self.systray])
 			self.listBox.Select(0)
-			self.listBox.SetFocus()
 		else:
-			self.tasksLabel.SetLabel(_("No icons found on the System Tray."))
+			self.tasksLabel.SetLabel(emptyLabel)
 			self.listBox.SetItems([])
+		self.listBox.SetFocus()
