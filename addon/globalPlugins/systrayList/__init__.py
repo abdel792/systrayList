@@ -64,6 +64,28 @@ def activate(item, events, useInvoke):
 	mouseEvents(item[1], *events)
 
 
+def _isExcludedSystemTrayElement(element, client, className):
+	if className in ("SystemTray.OmniButton", "SystemTray.ShowDesktopButton"):
+		return True
+	try:
+		walker = client.RawViewWalker
+		child = walker.GetFirstChildElement(element)
+		while child is not None:
+			try:
+				automationId = child.CurrentAutomationId or ""
+				if automationId in ("TimeInnerTextBlock", "DateInnerTextBlock"):
+					return True
+			except (COMError, ValueError):
+				pass
+			try:
+				child = walker.GetNextSiblingElement(child)
+			except (COMError, ValueError):
+				break
+	except (COMError, ValueError):
+		pass
+	return False
+
+
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def __init__(self):
 		super(GlobalPlugin, self).__init__()
@@ -119,10 +141,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		except COMError:
 			return []
 		leafs = []
+		filterSystemTray = classNamePrefix == "SystemTray."
 		for i in range(elements.Length if elements else 0):
 			element = elements.GetElement(i)
 			try:
-				if not (element.CurrentClassName or "").startswith(classNamePrefix):
+				className = element.CurrentClassName or ""
+				if not className.startswith(classNamePrefix):
+					continue
+				if filterSystemTray and _isExcludedSystemTrayElement(element, client, className):
 					continue
 				name = element.CurrentName or ""
 				rect = element.CurrentBoundingRectangle
@@ -214,7 +240,7 @@ class SystrayListDialog(wx.Dialog):
 		leftDoubleClickButton = wx.Button(self, leftDoubleClickButtonID, _("Left &Double Click"))
 		buttonsSizer.Add(leftDoubleClickButton)
 		rightClickButtonID = wx.NewIdRef()
-		# Translators: A button in the system tray list dialog to perform right mouse click.
+		# Translators: A button on the system tray list dialog to perform right mouse click.
 		rightClickButton = wx.Button(self, rightClickButtonID, _("&Right Click"))
 		buttonsSizer.Add(rightClickButton)
 		cancelButton = wx.Button(self, wx.ID_CANCEL)
@@ -276,9 +302,12 @@ class SystrayListDialog(wx.Dialog):
 		# Clear the label, otherwise a jumble of labels will be shown on screen and via screen review.
 		self.tasksLabel.SetLabel("")
 		self.SetTitle(title)
-		self.tasksLabel.SetLabel(label)
 		self.systray = systray
-		self.listBox.SetItems([obj[0] for obj in self.systray])
 		if self.systray:
+			self.tasksLabel.SetLabel(label)
+			self.listBox.SetItems([obj[0] for obj in self.systray])
 			self.listBox.Select(0)
-		self.listBox.SetFocus()
+			self.listBox.SetFocus()
+		else:
+			self.tasksLabel.SetLabel(_("No icons found on the System Tray."))
+			self.listBox.SetItems([])
